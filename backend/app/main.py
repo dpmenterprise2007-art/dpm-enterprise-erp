@@ -16,6 +16,7 @@ from app.routers.masters import router as masters_router
 from app.routers.leads import router as leads_router
 from app.routers.public_marketing import router as public_marketing_router
 from app.routers.projects import router as projects_router, Project, BOQ, BOQLine  # noqa: F401 - register models
+from app.routers.accounting import router as accounting_router, LedgerAccount, Journal, JournalLine  # noqa: F401 - register models
 from app.ui import router as ui_router
 
 
@@ -63,6 +64,7 @@ app.include_router(leads_router)
 app.include_router(public_marketing_router)
 app.include_router(invoices_router)
 app.include_router(projects_router)
+app.include_router(accounting_router)
 
 
 @app.get("/health", tags=["System"])
