@@ -10,7 +10,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import DateTime, ForeignKey, Numeric, String, Text, Uuid, UniqueConstraint, select
+from sqlalchemy import DateTime, ForeignKey, Numeric, String, Text, Uuid, UniqueConstraint, select, update
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship, selectinload
 
 from app.db import Base, get_db
@@ -175,8 +175,9 @@ def get_journal(journal_id: uuid.UUID, db: Session = Depends(get_db)):
 @router.post("/journals/{journal_id}/post", response_model=JournalRead)
 def post_journal(journal_id: uuid.UUID, db: Session = Depends(get_db),
                  user=Depends(get_current_user)):
-    # SQLite preview has no row-level FOR UPDATE semantics. Production requires
-    # PostgreSQL + concurrency tests to guarantee single-writer posting.
+    # Obtain a consistent snapshot before the conditional transition below.
+    # SQLite preview offers no row-level FOR UPDATE; production must use
+    # a transactional database, explicit migrations and concurrency tests.
     record = db.scalar(select(Journal).options(selectinload(Journal.lines)).
                        where(Journal.id == journal_id).with_for_update())
     if record is None:
@@ -192,12 +193,19 @@ def post_journal(journal_id: uuid.UUID, db: Session = Depends(get_db),
     accounts = db.scalars(select(LedgerAccount).where(LedgerAccount.id.in_(ids))).all()
     if len(accounts) != len(ids) or any(not account.is_active for account in accounts):
         raise HTTPException(status_code=422, detail="Journal contains an inactive or missing account")
-    record.status = "posted"
-    record.posted_at = now_utc()
-    record.posted_by = user.id
+    # Compare-and-swap prevents a second poster from silently approving the
+    # same draft. All operations commit in one transaction.
+    db.expire(record, ["status", "posted_at", "posted_by"])
+    transition = db.execute(
+        update(Journal).where(Journal.id == journal_id, Journal.status == "draft")
+        .values(status="posted", posted_at=now_utc(), posted_by=user.id)
+    )
+    if transition.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Journal was already posted or changed")
     db.commit()
-    db.refresh(record)
-    return record
+    return db.scalar(select(Journal).options(selectinload(Journal.lines)).
+                     where(Journal.id == journal_id))
 
 
 @router.get("/trial-balance")
