@@ -250,3 +250,20 @@ def financial_statements(db: Session = Depends(get_db)):
                               "total_liabilities": totals["liability"], "ledger_equity": totals["equity"],
                               "unclosed_profit": profit,
                               "difference": totals["asset"] - totals["liability"] - totals["equity"] - profit}}
+
+
+@router.get("/gst/sales-register")
+def gst_sales_register(start: datetime, end: datetime, db: Session = Depends(get_db)):
+    """Issued sales invoices in a half-open date interval; not a statutory return."""
+    from app.models import Invoice
+    if start >= end:
+        raise HTTPException(status_code=422, detail="Start must precede end")
+    invoices = db.scalars(select(Invoice).where(
+        Invoice.status == "issued", Invoice.invoice_date >= start,
+        Invoice.invoice_date < end).order_by(Invoice.invoice_date, Invoice.id)).all()
+    fields = ("taxable_total", "cgst_total", "sgst_total", "igst_total", "grand_total")
+    rows = [{"invoice_number": i.invoice_number, "invoice_date": i.invoice_date,
+             "customer_gstin": i.customer_gstin, "place_of_supply": i.place_of_supply,
+             **{field: getattr(i, field) for field in fields}} for i in invoices]
+    return {"start": start, "end_exclusive": end, "currency": "INR", "rows": rows,
+            "totals": {field: sum((row[field] for row in rows), Decimal("0.00")) for field in fields}}
