@@ -328,3 +328,57 @@ def gst_ledger_reconciliation(start: datetime, end: datetime,
     return {"currency": "INR", "rows": rows,
             "matched": all(row["difference"] == 0 for row in rows),
             "basis": "invoice date versus journal posting date"}
+
+
+class InvoiceLedgerMapping(BaseModel):
+    receivable_code: str
+    revenue_code: str
+    cgst_code: str
+    sgst_code: str
+    igst_code: str
+
+@router.post("/invoices/{invoice_id}/post-ledger", response_model=JournalRead)
+def post_invoice_ledger(invoice_id: uuid.UUID, mapping: InvoiceLedgerMapping,
+                        db: Session = Depends(get_db), user=Depends(get_current_user)):
+    from app.models import Invoice
+    from sqlalchemy.exc import IntegrityError
+    invoice = db.scalar(select(Invoice).where(Invoice.id == invoice_id).with_for_update())
+    if invoice is None:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    if invoice.status != "issued":
+        raise HTTPException(status_code=409, detail="Invoice must be issued")
+    reference = f"INV:{invoice.id}"
+    existing = db.scalar(select(Journal).where(Journal.reference == reference))
+    if existing is not None:
+        return existing
+    specs = [(mapping.receivable_code, "asset", invoice.grand_total, Decimal("0")),
+             (mapping.revenue_code, "income", Decimal("0"), invoice.taxable_total),
+             (mapping.cgst_code, "liability", Decimal("0"), invoice.cgst_total),
+             (mapping.sgst_code, "liability", Decimal("0"), invoice.sgst_total),
+             (mapping.igst_code, "liability", Decimal("0"), invoice.igst_total)]
+    codes = [s[0] for s in specs]
+    if len(set(codes)) != len(codes):
+        raise HTTPException(status_code=422, detail="Distinct ledger accounts required")
+    accounts = {a.code: a for a in db.scalars(select(LedgerAccount).where(
+        LedgerAccount.code.in_(codes))).all()}
+    lines = []
+    for code, category, debit, credit in specs:
+        account = accounts.get(code)
+        if account is None or not account.is_active or account.category != category:
+            raise HTTPException(status_code=422, detail=f"Invalid ledger account: {code}")
+        if debit or credit:
+            lines.append(JournalLine(account_id=account.id, debit=debit, credit=credit))
+    try:
+        validate_balanced([(line.debit, line.credit) for line in lines])
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    journal = Journal(reference=reference, description=f"Sales invoice {invoice.invoice_number}",
+                      status="posted", posted_at=now_utc(), posted_by=user.id, lines=lines)
+    db.add(journal)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Invoice ledger posting conflict") from exc
+    db.refresh(journal)
+    return journal
