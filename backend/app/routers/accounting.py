@@ -267,3 +267,31 @@ def gst_sales_register(start: datetime, end: datetime, db: Session = Depends(get
              **{field: getattr(i, field) for field in fields}} for i in invoices]
     return {"start": start, "end_exclusive": end, "currency": "INR", "rows": rows,
             "totals": {field: sum((row[field] for row in rows), Decimal("0.00")) for field in fields}}
+
+
+@router.post("/journals/{journal_id}/reverse", response_model=JournalRead)
+def reverse_journal(journal_id: uuid.UUID, db: Session = Depends(get_db),
+                    user=Depends(get_current_user)):
+    from sqlalchemy.exc import IntegrityError
+    original = db.scalar(select(Journal).options(selectinload(Journal.lines)).
+                         where(Journal.id == journal_id).with_for_update())
+    if original is None:
+        raise HTTPException(status_code=404, detail="Journal not found")
+    if original.status != "posted" or original.reference.startswith("REV:"):
+        raise HTTPException(status_code=409, detail="Only original posted journals can be reversed")
+    reference = f"REV:{original.id}"
+    if db.scalar(select(Journal.id).where(Journal.reference == reference)):
+        raise HTTPException(status_code=409, detail="Journal already reversed")
+    lines = [JournalLine(account_id=line.account_id, debit=line.credit, credit=line.debit)
+             for line in original.lines]
+    validate_balanced([(line.debit, line.credit) for line in lines])
+    reversal = Journal(reference=reference, description=f"Reversal of {original.reference}",
+                       status="posted", posted_at=now_utc(), posted_by=user.id, lines=lines)
+    db.add(reversal)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Reversal conflict") from exc
+    db.refresh(reversal)
+    return reversal
