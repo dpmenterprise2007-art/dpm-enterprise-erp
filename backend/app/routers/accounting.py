@@ -295,3 +295,36 @@ def reverse_journal(journal_id: uuid.UUID, db: Session = Depends(get_db),
         raise HTTPException(status_code=409, detail="Reversal conflict") from exc
     db.refresh(reversal)
     return reversal
+
+
+@router.get("/gst/ledger-reconciliation")
+def gst_ledger_reconciliation(start: datetime, end: datetime,
+                              cgst_code: str, sgst_code: str, igst_code: str,
+                              db: Session = Depends(get_db)):
+    """Compare issued sales tax against designated output-tax ledger accounts.
+    Differences require review; this is not a GST return or filing.
+    """
+    codes = {"cgst_total": cgst_code, "sgst_total": sgst_code, "igst_total": igst_code}
+    if len(set(codes.values())) != 3:
+        raise HTTPException(status_code=422, detail="Three distinct output tax accounts required")
+    register = gst_sales_register(start, end, db)
+    accounts = db.scalars(select(LedgerAccount).where(LedgerAccount.code.in_(list(codes.values())))).all()
+    by_code = {account.code: account for account in accounts}
+    if len(by_code) != 3 or any(a.category != "liability" for a in accounts):
+        raise HTTPException(status_code=422, detail="Output tax liability accounts required")
+    journals = db.scalars(select(Journal).options(selectinload(Journal.lines)).where(
+        Journal.status == "posted", Journal.posted_at >= start, Journal.posted_at < end)).all()
+    totals = {a.id: Decimal("0.00") for a in accounts}
+    for journal in journals:
+        for line in journal.lines:
+            if line.account_id in totals:
+                totals[line.account_id] += line.credit - line.debit
+    rows = []
+    for field, code in codes.items():
+        sales = register["totals"][field]
+        ledger = totals[by_code[code].id]
+        rows.append({"tax": field, "account": code, "sales_register": sales,
+                     "ledger_net_credit": ledger, "difference": sales - ledger})
+    return {"currency": "INR", "rows": rows,
+            "matched": all(row["difference"] == 0 for row in rows),
+            "basis": "invoice date versus journal posting date"}
