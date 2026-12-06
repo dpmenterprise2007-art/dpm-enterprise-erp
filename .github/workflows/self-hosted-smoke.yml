@@ -26,6 +26,9 @@ jobs:
             sleep 2
           done
           curl --fail http://127.0.0.1:8000/health
+          curl --fail http://127.0.0.1:8000/ready
+          curl --fail http://127.0.0.1:8000/openapi.json > /tmp/dpm-openapi.json
+          python -c 'import json; p=json.load(open("/tmp/dpm-openapi.json"))["paths"]; assert "/ready" in p; assert "/api/v1/accounting/financial-statements" in p'
           docker compose exec -T db psql -U dpm -d dpm -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM erp_journals;'
       - name: Backup and isolated restore
         run: |
