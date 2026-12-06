@@ -51,3 +51,24 @@ def test_api_schema_accepts_balanced_journal():
         ],
     )
     assert len(payload.lines) == 2
+
+
+def test_api_schema_rejects_single_line_journal():
+    with pytest.raises(ValidationError):
+        JournalCreate(
+            reference="JV-TEST-SINGLE",
+            description="Insufficient journal lines",
+            lines=[JournalLineInput(account_id=uuid.uuid4(), debit=Decimal("100"))],
+        )
+
+
+def test_api_schema_rejects_both_debit_and_credit_on_one_line():
+    with pytest.raises(ValidationError):
+        JournalCreate(
+            reference="JV-TEST-INVALID",
+            description="Mutually exclusive debit credit",
+            lines=[
+                JournalLineInput(account_id=uuid.uuid4(), debit=Decimal("100"), credit=Decimal("10")),
+                JournalLineInput(account_id=uuid.uuid4(), credit=Decimal("90")),
+            ],
+        )
