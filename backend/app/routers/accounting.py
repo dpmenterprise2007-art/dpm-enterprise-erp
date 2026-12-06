@@ -225,3 +225,28 @@ def trial_balance(db: Session = Depends(get_db)):
     return {"currency": "INR", "rows": rows,
             "total_debit": sum((row["debit"] for row in rows), Decimal("0.00")),
             "total_credit": sum((row["credit"] for row in rows), Decimal("0.00"))}
+
+
+@router.get("/financial-statements")
+def financial_statements(db: Session = Depends(get_db)):
+    """Cumulative posted-ledger statements, not statutory period reports."""
+    report = trial_balance(db)
+    groups = {key: [] for key in ("asset", "liability", "equity", "income", "expense")}
+    totals = {key: Decimal("0.00") for key in groups}
+    for row in report["rows"]:
+        category = row["category"]
+        amount = row["debit"] - row["credit"]
+        if category in ("liability", "equity", "income"):
+            amount = -amount
+        groups[category].append({"code": row["code"], "name": row["name"], "amount": amount})
+        totals[category] += amount
+    profit = totals["income"] - totals["expense"]
+    return {"currency": "INR", "basis": "all posted journals",
+            "profit_and_loss": {"income": groups["income"], "expenses": groups["expense"],
+                                "total_income": totals["income"], "total_expenses": totals["expense"],
+                                "net_profit": profit},
+            "balance_sheet": {"assets": groups["asset"], "liabilities": groups["liability"],
+                              "equity": groups["equity"], "total_assets": totals["asset"],
+                              "total_liabilities": totals["liability"], "ledger_equity": totals["equity"],
+                              "unclosed_profit": profit,
+                              "difference": totals["asset"] - totals["liability"] - totals["equity"] - profit}}
