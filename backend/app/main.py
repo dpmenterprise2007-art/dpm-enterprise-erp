@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.config import settings
 from app.db import Base, SessionLocal, engine
@@ -70,3 +70,15 @@ app.include_router(accounting_router)
 @app.get("/health", tags=["System"])
 def health() -> dict[str, str]:
     return {"status": "ok", "application": "DPM ENTERPRISE ERP"}
+
+
+@app.get("/ready", tags=["System"])
+def readiness():
+    from fastapi import HTTPException
+    from sqlalchemy.exc import SQLAlchemyError
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Database unavailable") from exc
+    return {"status": "ready"}
