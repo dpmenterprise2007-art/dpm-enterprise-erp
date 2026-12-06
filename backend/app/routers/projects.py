@@ -148,7 +148,8 @@ class BOQRead(BaseModel):
     lines: list[BOQLineRead]
 
 
-router = APIRouter(prefix="/api/v1", tags=["Projects and BOQ"], dependencies=[Depends(get_current_user)])
+# Cost and margin details are commercially sensitive: admin-only until field-level RBAC is implemented.
+router = APIRouter(prefix="/api/v1", tags=["Projects and BOQ"], dependencies=[Depends(require_admin)])
 
 
 @router.post("/projects", response_model=ProjectRead, status_code=status.HTTP_201_CREATED)
