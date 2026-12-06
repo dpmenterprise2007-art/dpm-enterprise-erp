@@ -382,3 +382,23 @@ def post_invoice_ledger(invoice_id: uuid.UUID, mapping: InvoiceLedgerMapping,
         raise HTTPException(status_code=409, detail="Invoice ledger posting conflict") from exc
     db.refresh(journal)
     return journal
+
+
+@router.get("/gst/output-tax-summary")
+def gst_output_tax_summary(start: datetime, end: datetime, db: Session = Depends(get_db)):
+    """Internal outward supply summary for return preparation; not filing-ready."""
+    register = gst_sales_register(start, end, db)
+    groups = {}
+    for row in register["rows"]:
+        key = (row["place_of_supply"], "registered" if row["customer_gstin"] else "unregistered")
+        if key not in groups:
+            groups[key] = {"place_of_supply": key[0], "customer_type": key[1],
+                           "invoice_count": 0, **{field: Decimal("0.00") for field in register["totals"]}}
+        group = groups[key]
+        group["invoice_count"] += 1
+        for field in register["totals"]:
+            group[field] += row[field]
+    return {"start": start, "end_exclusive": end, "currency": "INR",
+            "groups": list(groups.values()), "totals": register["totals"],
+            "filing_ready": False,
+            "limitations": ["Credit and debit notes, exemptions, reverse charge and ITC require separate reconciliation."]}
