@@ -72,3 +72,9 @@ def test_api_schema_rejects_both_debit_and_credit_on_one_line():
                 JournalLineInput(account_id=uuid.uuid4(), credit=Decimal("90")),
             ],
         )
+
+
+@pytest.mark.parametrize("amount", [Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")])
+def test_nonfinite_journal_amount_rejected(amount):
+    with pytest.raises(ValueError, match="finite"):
+        validate_balanced([(amount, Decimal("0")), (Decimal("0"), Decimal("1"))])
