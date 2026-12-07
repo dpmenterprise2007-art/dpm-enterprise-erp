@@ -11,6 +11,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import DateTime, ForeignKey, Numeric, String, Text, Uuid, UniqueConstraint, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship, selectinload
 
 from app.db import Base, get_db
@@ -33,6 +34,8 @@ def validate_balanced(lines: list[tuple[Decimal, Decimal]]) -> tuple[Decimal, De
         raise ValueError("A journal requires at least two lines")
     debits = credits = Decimal("0.00")
     for debit, credit in lines:
+        if not debit.is_finite() or not credit.is_finite():
+            raise ValueError("Journal amounts must be finite")
         if debit < 0 or credit < 0:
             raise ValueError("Negative journal amounts are not allowed")
         if (debit > 0) == (credit > 0):
@@ -139,7 +142,11 @@ def create_account(payload: AccountInput, db: Session = Depends(get_db)):
         raise HTTPException(status_code=409, detail="Account code already exists")
     account = LedgerAccount(**payload.model_dump())
     db.add(account)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Account could not be created due to a data conflict") from exc
     db.refresh(account)
     return account
 
@@ -160,7 +167,11 @@ def create_journal(payload: JournalCreate, db: Session = Depends(get_db)):
     record = Journal(reference=payload.reference, description=payload.description,
                      lines=[JournalLine(**line.model_dump()) for line in payload.lines])
     db.add(record)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Journal could not be created due to a data conflict") from exc
     return db.scalar(select(Journal).options(selectinload(Journal.lines)).where(Journal.id == record.id))
 
 
