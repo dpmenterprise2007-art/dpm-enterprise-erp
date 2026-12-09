@@ -236,3 +236,180 @@ def trial_balance(db: Session = Depends(get_db)):
     return {"currency": "INR", "rows": rows,
             "total_debit": sum((row["debit"] for row in rows), Decimal("0.00")),
             "total_credit": sum((row["credit"] for row in rows), Decimal("0.00"))}
+
+
+@router.get("/financial-statements")
+def financial_statements(db: Session = Depends(get_db)):
+    """Cumulative posted-ledger statements, not statutory period reports."""
+    report = trial_balance(db)
+    groups = {key: [] for key in ("asset", "liability", "equity", "income", "expense")}
+    totals = {key: Decimal("0.00") for key in groups}
+    for row in report["rows"]:
+        category = row["category"]
+        amount = row["debit"] - row["credit"]
+        if category in ("liability", "equity", "income"):
+            amount = -amount
+        groups[category].append({"code": row["code"], "name": row["name"], "amount": amount})
+        totals[category] += amount
+    profit = totals["income"] - totals["expense"]
+    return {"currency": "INR", "basis": "all posted journals",
+            "profit_and_loss": {"income": groups["income"], "expenses": groups["expense"],
+                                "total_income": totals["income"], "total_expenses": totals["expense"],
+                                "net_profit": profit},
+            "balance_sheet": {"assets": groups["asset"], "liabilities": groups["liability"],
+                              "equity": groups["equity"], "total_assets": totals["asset"],
+                              "total_liabilities": totals["liability"], "ledger_equity": totals["equity"],
+                              "unclosed_profit": profit,
+                              "difference": totals["asset"] - totals["liability"] - totals["equity"] - profit}}
+
+
+@router.get("/gst/sales-register")
+def gst_sales_register(start: datetime, end: datetime, db: Session = Depends(get_db)):
+    """Issued sales invoices in a half-open date interval; not a statutory return."""
+    from app.models import Invoice
+    if start >= end:
+        raise HTTPException(status_code=422, detail="Start must precede end")
+    invoices = db.scalars(select(Invoice).where(
+        Invoice.status == "issued", Invoice.invoice_date >= start,
+        Invoice.invoice_date < end).order_by(Invoice.invoice_date, Invoice.id)).all()
+    fields = ("taxable_total", "cgst_total", "sgst_total", "igst_total", "grand_total")
+    rows = [{"invoice_number": i.invoice_number, "invoice_date": i.invoice_date,
+             "customer_gstin": i.customer_gstin, "place_of_supply": i.place_of_supply,
+             **{field: getattr(i, field) for field in fields}} for i in invoices]
+    return {"start": start, "end_exclusive": end, "currency": "INR", "rows": rows,
+            "totals": {field: sum((row[field] for row in rows), Decimal("0.00")) for field in fields}}
+
+
+@router.post("/journals/{journal_id}/reverse", response_model=JournalRead)
+def reverse_journal(journal_id: uuid.UUID, db: Session = Depends(get_db),
+                    user=Depends(get_current_user)):
+    from sqlalchemy.exc import IntegrityError
+    original = db.scalar(select(Journal).options(selectinload(Journal.lines)).
+                         where(Journal.id == journal_id).with_for_update())
+    if original is None:
+        raise HTTPException(status_code=404, detail="Journal not found")
+    if original.status != "posted" or original.reference.startswith("REV:"):
+        raise HTTPException(status_code=409, detail="Only original posted journals can be reversed")
+    reference = f"REV:{original.id}"
+    if db.scalar(select(Journal.id).where(Journal.reference == reference)):
+        raise HTTPException(status_code=409, detail="Journal already reversed")
+    lines = [JournalLine(account_id=line.account_id, debit=line.credit, credit=line.debit)
+             for line in original.lines]
+    validate_balanced([(line.debit, line.credit) for line in lines])
+    reversal = Journal(reference=reference, description=f"Reversal of {original.reference}",
+                       status="posted", posted_at=now_utc(), posted_by=user.id, lines=lines)
+    db.add(reversal)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Reversal conflict") from exc
+    db.refresh(reversal)
+    return reversal
+
+
+@router.get("/gst/ledger-reconciliation")
+def gst_ledger_reconciliation(start: datetime, end: datetime,
+                              cgst_code: str, sgst_code: str, igst_code: str,
+                              db: Session = Depends(get_db)):
+    """Compare issued sales tax against designated output-tax ledger accounts.
+    Differences require review; this is not a GST return or filing.
+    """
+    codes = {"cgst_total": cgst_code, "sgst_total": sgst_code, "igst_total": igst_code}
+    if len(set(codes.values())) != 3:
+        raise HTTPException(status_code=422, detail="Three distinct output tax accounts required")
+    register = gst_sales_register(start, end, db)
+    accounts = db.scalars(select(LedgerAccount).where(LedgerAccount.code.in_(list(codes.values())))).all()
+    by_code = {account.code: account for account in accounts}
+    if len(by_code) != 3 or any(a.category != "liability" for a in accounts):
+        raise HTTPException(status_code=422, detail="Output tax liability accounts required")
+    journals = db.scalars(select(Journal).options(selectinload(Journal.lines)).where(
+        Journal.status == "posted", Journal.posted_at >= start, Journal.posted_at < end)).all()
+    totals = {a.id: Decimal("0.00") for a in accounts}
+    for journal in journals:
+        for line in journal.lines:
+            if line.account_id in totals:
+                totals[line.account_id] += line.credit - line.debit
+    rows = []
+    for field, code in codes.items():
+        sales = register["totals"][field]
+        ledger = totals[by_code[code].id]
+        rows.append({"tax": field, "account": code, "sales_register": sales,
+                     "ledger_net_credit": ledger, "difference": sales - ledger})
+    return {"currency": "INR", "rows": rows,
+            "matched": all(row["difference"] == 0 for row in rows),
+            "basis": "invoice date versus journal posting date"}
+
+
+class InvoiceLedgerMapping(BaseModel):
+    receivable_code: str
+    revenue_code: str
+    cgst_code: str
+    sgst_code: str
+    igst_code: str
+
+@router.post("/invoices/{invoice_id}/post-ledger", response_model=JournalRead)
+def post_invoice_ledger(invoice_id: uuid.UUID, mapping: InvoiceLedgerMapping,
+                        db: Session = Depends(get_db), user=Depends(get_current_user)):
+    from app.models import Invoice
+    from sqlalchemy.exc import IntegrityError
+    invoice = db.scalar(select(Invoice).where(Invoice.id == invoice_id).with_for_update())
+    if invoice is None:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    if invoice.status != "issued":
+        raise HTTPException(status_code=409, detail="Invoice must be issued")
+    reference = f"INV:{invoice.id}"
+    existing = db.scalar(select(Journal).where(Journal.reference == reference))
+    if existing is not None:
+        return existing
+    specs = [(mapping.receivable_code, "asset", invoice.grand_total, Decimal("0")),
+             (mapping.revenue_code, "income", Decimal("0"), invoice.taxable_total),
+             (mapping.cgst_code, "liability", Decimal("0"), invoice.cgst_total),
+             (mapping.sgst_code, "liability", Decimal("0"), invoice.sgst_total),
+             (mapping.igst_code, "liability", Decimal("0"), invoice.igst_total)]
+    codes = [s[0] for s in specs]
+    if len(set(codes)) != len(codes):
+        raise HTTPException(status_code=422, detail="Distinct ledger accounts required")
+    accounts = {a.code: a for a in db.scalars(select(LedgerAccount).where(
+        LedgerAccount.code.in_(codes))).all()}
+    lines = []
+    for code, category, debit, credit in specs:
+        account = accounts.get(code)
+        if account is None or not account.is_active or account.category != category:
+            raise HTTPException(status_code=422, detail=f"Invalid ledger account: {code}")
+        if debit or credit:
+            lines.append(JournalLine(account_id=account.id, debit=debit, credit=credit))
+    try:
+        validate_balanced([(line.debit, line.credit) for line in lines])
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    journal = Journal(reference=reference, description=f"Sales invoice {invoice.invoice_number}",
+                      status="posted", posted_at=now_utc(), posted_by=user.id, lines=lines)
+    db.add(journal)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Invoice ledger posting conflict") from exc
+    db.refresh(journal)
+    return journal
+
+
+@router.get("/gst/output-tax-summary")
+def gst_output_tax_summary(start: datetime, end: datetime, db: Session = Depends(get_db)):
+    """Internal outward supply summary for return preparation; not filing-ready."""
+    register = gst_sales_register(start, end, db)
+    groups = {}
+    for row in register["rows"]:
+        key = (row["place_of_supply"], "registered" if row["customer_gstin"] else "unregistered")
+        if key not in groups:
+            groups[key] = {"place_of_supply": key[0], "customer_type": key[1],
+                           "invoice_count": 0, **{field: Decimal("0.00") for field in register["totals"]}}
+        group = groups[key]
+        group["invoice_count"] += 1
+        for field in register["totals"]:
+            group[field] += row[field]
+    return {"start": start, "end_exclusive": end, "currency": "INR",
+            "groups": list(groups.values()), "totals": register["totals"],
+            "filing_ready": False,
+            "limitations": ["Credit and debit notes, exemptions, reverse charge and ITC require separate reconciliation."]}

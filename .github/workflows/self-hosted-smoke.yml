@@ -1,0 +1,41 @@
+name: Self-hosted ERP smoke
+on:
+  pull_request:
+  push:
+    branches: ['feature/self-hosted-deployment-20261207']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: deploy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start isolated stack
+        run: |
+          umask 077
+          printf 'DB_PASSWORD=%s\nJWT_SECRET_KEY=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
+          docker compose up -d --build
+      - name: Verify HTTP and database
+        run: |
+          for i in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:8000/health; then break; fi
+            sleep 2
+          done
+          curl --fail http://127.0.0.1:8000/health
+          curl --fail http://127.0.0.1:8000/ready
+          curl --fail http://127.0.0.1:8000/openapi.json > /tmp/dpm-openapi.json
+          python -c 'import json; p=json.load(open("/tmp/dpm-openapi.json"))["paths"]; assert "/ready" in p; assert "/api/v1/accounting/financial-statements" in p'
+          docker compose exec -T db psql -U dpm -d dpm -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM erp_journals;'
+      - name: Backup and isolated restore
+        run: |
+          sh backup.sh
+          docker compose exec -T db createdb -U dpm dpm_restore
+          docker compose exec -T db pg_restore -U dpm -d dpm_restore --exit-on-error < "$(ls -t backups/*.dump | head -1)"
+          docker compose exec -T db psql -U dpm -d dpm_restore -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM erp_journals;'
+      - name: Cleanup
+        if: always()
+        run: docker compose down -v
