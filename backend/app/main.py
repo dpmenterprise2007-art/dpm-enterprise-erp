@@ -6,6 +6,8 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 
 from app.config import settings
+from app.hardening import validate_runtime, database_ready
+from fastapi import HTTPException
 from app.db import Base, SessionLocal, engine
 from app import models  # noqa: F401 - register SQLAlchemy models
 from app.models import User
@@ -22,7 +24,9 @@ from app.ui import router as ui_router
 async def lifespan(app: FastAPI):
     # Preview bootstrap. Production requires persistent managed DB, migrations,
     # secure secret rotation, and tested backups before business data is entered.
-    Base.metadata.create_all(bind=engine)
+    validate_runtime(settings)
+    if settings.app_env.lower() in {"development", "test", "testing"}:
+        Base.metadata.create_all(bind=engine)
 
     # Provision the first administrator from private Render environment variables.
     # Never overwrite an existing account or reset an existing administrator.
@@ -66,3 +70,10 @@ app.include_router(invoices_router)
 @app.get("/health", tags=["System"])
 def health() -> dict[str, str]:
     return {"status": "ok", "application": "DPM ENTERPRISE ERP"}
+
+
+@app.get("/ready", tags=["System"])
+def ready():
+    if not database_ready(engine):
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    return {"status": "ready"}
