@@ -1,0 +1,25 @@
+name: ERP Phase 2 isolated checks
+on:
+  push:
+    branches: ['security/phase2-staging']
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      APP_ENV: test
+      DATABASE_URL: 'sqlite:///:memory:'
+      BOOTSTRAP_ADMIN_EMAIL: ''
+      BOOTSTRAP_ADMIN_PASSWORD: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - run: python -m pytest -q tests/test_hardening.py tests/test_migration_phase2.py
